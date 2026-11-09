@@ -2,7 +2,6 @@ import copy
 import json
 import logging
 import re
-import uuid
 
 from svtplay_dl.error import ServiceError
 from svtplay_dl.fetcher.hls import hlsparse
@@ -18,7 +17,7 @@ class Dr(Service, OpenGraphThumbMixin):
     def get(self):
         data = self.get_urldata()
 
-        match = re.search("__data = ([^<]+)</script>", data)
+        match = re.search(r"__data = (.+?)</script>", data)
         if not match:
             match = re.search('source src="([^"]+)"', data)
             if not match:
@@ -31,56 +30,40 @@ class Dr(Service, OpenGraphThumbMixin):
             else:
                 yield from hlsparse(self.config, res, match.group(1), output=self.output)
             return
-        apimatch = re.search("CLIENT_SERVICE_URL='([^']+)", data)
-        if not apimatch:
-            yield ServiceError("Can't find api server.")
-            return
-        apiserver = apimatch.group(1)
         janson = json.loads(match.group(1))
         page = janson["cache"]["page"][list(janson["cache"]["page"].keys())[0]]
-        vid = None
 
         if page["key"] != "Watch":
             yield ServiceError("Wrong url, need to be video url")
             return
-        vid = page["entries"][0]["item"]["id"]
+        item = page["entries"][0]["item"]
 
-        self.output["id"] = vid
-        if "season" in page["entries"][0]["item"]:
-            self.output["title"] = page["entries"][0]["item"]["season"]["title"]
-            self.output["season"] = page["entries"][0]["item"]["season"]["seasonNumber"]
-            self.output["episode"] = page["entries"][0]["item"]["episodeNumber"]
-            if "contextualTitle" in page["entries"][0]["item"]:
-                self.output["episodename"] = page["entries"][0]["item"]["contextualTitle"]
-        elif "title" in page["entries"][0]["item"]:
-            self.output["title"] = page["entries"][0]["item"]["title"]
+        self.output["id"] = item["id"]
+        if "season" in item:
+            self.output["title"] = item["season"]["title"]
+            self.output["season"] = item["season"]["seasonNumber"]
+            self.output["episode"] = item["episodeNumber"]
+            if "contextualTitle" in item:
+                self.output["episodename"] = item["contextualTitle"]
+        elif "title" in item:
+            self.output["title"] = item["title"]
 
-        deviceid = uuid.uuid1()
-        res = self.http.request(
-            "post",
-            "https://isl.dr-massive.com/api/authorization/anonymous-sso?device=web_browser&ff=idp%2Cldp&lang=da",
-            json={"deviceId": str(deviceid), "scopes": ["Catalog"], "optout": True},
-        )
-        token = res.json()[0]["value"]
-
-        entries = []
-        url = f"{apiserver}/account/items/{vid}/videos?delivery=stream&device=web_browser&" f"ff=idp%2Cldp&lang=da&resolution=HD-1080&sub=Anonymous"
-        res = self.http.request("get", url, headers={"x-authorization": f"Bearer {token}"})
-        if res.status_code > 400:
+        video = self._find_stream(item)
+        if video is None:
             yield ServiceError("Can't find the video or its geoblocked")
             return
-        for video in res.json():
-            if video["accessService"] == "StandardVideo" and video["format"] == "video/hls":
-                res = self.http.request("get", video["url"])
-                if res.status_code > 400:
-                    yield ServiceError("Can't play this because the video is geoblocked or not available.")
-                else:
-                    hls = hlsparse(self.config, res, video["url"], output=self.output)
-                    entries.append(hls)
-                    if len(video["subtitles"]) > 0:
-                        for i in video["subtitles"]:
-                            sub = subtitle_probe(copy.copy(self.config), i["link"], name=i["language"], output=self.output)
-                            entries.append(sub)
+
+        entries = []
+        res = self.http.request("get", video["Url"])
+        if res.status_code > 400:
+            yield ServiceError("Can't play this because the video is geoblocked or not available.")
+            return
+        entries.append(hlsparse(self.config, res, video["Url"], output=self.output))
+        fields = {i["Key"]: i["Value"] for i in video.get("CustomFields", [])}
+        for i in json.loads(fields.get("Subtitles", "[]")):
+            name = i["subtitleLanguagesFulfilled"][0] if i.get("subtitleLanguagesFulfilled") else None
+            entries.append(subtitle_probe(copy.copy(self.config), i["subtitleLink"], name=name, output=self.output))
+
         subs = []
         for entry in entries:
             for i in entry:
@@ -99,11 +82,22 @@ class Dr(Service, OpenGraphThumbMixin):
             else:
                 yield from subs
 
+    def _find_stream(self, item):
+        # The page embeds every available stream, prefer the standard (no audio description) HLS one.
+        for media in item.get("extensions", {}).get("MediaFiles", []):
+            if media.get("FileFormat") != "video/hls" or media.get("DeliveryType") != "Stream":
+                continue
+            for subfile in media.get("SubFiles", []):
+                fields = {i["Key"]: i["Value"] for i in subfile.get("CustomFields", [])}
+                if fields.get("AccessService") == "StandardVideo" and fields.get("IsTokenProtected") != "True":
+                    return subfile
+        return None
+
     def find_all_episodes(self, config):
         episodes = []
         seasons = []
         data = self.get_urldata()
-        match = re.search("__data = ([^<]+)</script>", data)
+        match = re.search(r"__data = (.+?)</script>", data)
         if not match:
             logging.error("Can't find video info.")
             return episodes
@@ -129,7 +123,7 @@ class Dr(Service, OpenGraphThumbMixin):
         if seasons:
             for season in seasons:
                 data = self.http.get(season).text
-                match = re.search("__data = ([^<]+)</script>", data)
+                match = re.search(r"__data = (.+?)</script>", data)
                 janson = json.loads(match.group(1))
                 page = janson["cache"]["page"][list(janson["cache"]["page"].keys())[0]]
                 episodes.extend(self._get_episodes(page))
