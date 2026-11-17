@@ -10,6 +10,7 @@ from svtplay_dl.fetcher.hls import hlsparse
 from svtplay_dl.service import OpenGraphThumbMixin
 from svtplay_dl.service import Service
 from svtplay_dl.subtitle import subtitle
+from svtplay_dl.utils.http import FIREFOX_UA
 
 
 class Plutotv(Service, OpenGraphThumbMixin):
@@ -21,6 +22,7 @@ class Plutotv(Service, OpenGraphThumbMixin):
 
     def get(self):
         self.data = self.get_urldata()
+        self._reset_useragent()
         parse = urlparse(self.url)
 
         match = re.search(r"<script id=\"__NEXT_DATA__\" type=\"application\/json\">({.+})<\/script>", self.data)
@@ -86,7 +88,14 @@ class Plutotv(Service, OpenGraphThumbMixin):
 
         path = None
         gql_json = gql_res.json()
-        for i in gql_json["data"]["streamingUrl"]["stitcherPaths"]:
+        streamingurl = (gql_json.get("data") or {}).get("streamingUrl")
+        if not streamingurl or not streamingurl.get("success") or not streamingurl.get("stitcherPaths"):
+            errors = gql_json.get("errors")
+            if errors:
+                logging.debug("pluto.tv streamingUrl errors: %s", errors)
+            yield ServiceError("Can't get streaming url from pluto.tv")
+            return
+        for i in streamingurl["stitcherPaths"]:
             if i["type"] == "hls":
                 path = i["path"]
         if path is None:
@@ -161,6 +170,7 @@ class Plutotv(Service, OpenGraphThumbMixin):
             logging.warning("Only works with tv shows")
             return episodes
         self.slug = urlmatch.group(2)
+        self._reset_useragent()
         self._janson()
 
         match = re.search(r"^/([^\/]+)/", parse.path)
@@ -196,6 +206,11 @@ class Plutotv(Service, OpenGraphThumbMixin):
 
         return episodes
 
+    def _reset_useragent(self) -> None:
+        # http.request() keeps headers on the session, so the curl user-agent from
+        # urldata_headers would stick. streamingUrl fails with it.
+        self.http.headers["User-Agent"] = FIREFOX_UA
+
     def _janson(self) -> None:
         self.playbackid = str(uuid.uuid1())
         self.query = {
@@ -216,3 +231,5 @@ class Plutotv(Service, OpenGraphThumbMixin):
         res = self.http.request("post", "https://pluto.tv/api/tn/app-shell/graphql/", json=self.query)
         self.janson = res.json()
         self.sessionToken = self.janson["data"]["ptvStart"]["session"]["jwt"]
+        for name, value in re.findall(r"(?:^|,\s*)([A-Za-z0-9_]+)=([^;,]*)", res.headers.get("x-external-set-cookie", "")):
+            self.http.cookies.set(name, value, domain=".pluto.tv")
