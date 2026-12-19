@@ -1,57 +1,86 @@
+import json
 import unittest
 
 from svtplay_dl.error import ServiceError
 from svtplay_dl.service.svt import _all_videos
-from svtplay_dl.service.svt import _page
-from svtplay_dl.service.svt import _stream_data
+from svtplay_dl.service.svt import _urql_page
 from svtplay_dl.service.svt import Svt
 from svtplay_dl.service.svtplay import timestamp
 from svtplay_dl.utils.parser import setup_defaults
 
 URL = "https://www.svt.se/nyheter/lokalt/gavleborg/appar-tar-over-barnens-fritid"
 
-# The payload svt.se embeds, split over two enqueue calls like the real pages do.
-ARTICLE = [
-    '[{\\"_1\\":2},\\"loaderData\\",{\\"_3\\":4},\\"layouts/RootLayout\\",{\\"_5\\":6},\\"page\\",{\\"_7\\":8,\\"_9\\":10',
-    '},\\"__typename\\",\\"NewsArticle\\",\\"topMedia\\",{\\"_7\\":11,\\"_12\\":13},\\"Video\\",\\"svtId\\",\\"eZx7Y99\\"]',
-]
-NO_VIDEO = [
-    '[{\\"_1\\":2},\\"loaderData\\",{\\"_3\\":4},\\"layouts/RootLayout\\",{\\"_5\\":6},\\"page\\",{\\"_7\\":8},\\"__typename\\",\\"NewsArticle\\"]',
-]
-# Points back at itself, so unflattening it must not recurse forever.
-CYCLIC = ['[{\\"_1\\":2},\\"loaderData\\",{\\"_1\\":2}]']
+ARTICLE = {"__typename": "NewsArticle", "topMedia": {"__typename": "Video", "svtId": "eZx7Y99"}}
+NO_VIDEO = {"__typename": "NewsArticle"}
 
 # A full article, everything _set_metadata reads.
-FULL = [
-    '[{\\"_1\\":2},\\"loaderData\\",{\\"_3\\":4},\\"layouts/RootLayout\\",{\\"_5\\":6},\\"page\\",{\\"_7\\":8,\\"_9\\":10,\\"_11\\":12,\\"_13\\":14,\\"_15\\":17},\\"__typename\\",\\"NewsArticle\\",\\"title\\",\\"Appar tar over barnens fritid\\",\\"published\\",\\"2026-08-28T05:30:05+02:00\\",\\"section\\",{\\"_29\\":16},\\"topMedia\\",\\"Gavleborg\\",{\\"_7\\":18,\\"_19\\":20,\\"_21\\":22,\\"_23\\":24,\\"_25\\":26},\\"Video\\",\\"svtId\\",\\"eZx7Y99\\",\\"metadataTitle\\",\\"Barnens kompisar ersatts av appar\\",\\"description\\",\\"Instagram, TikTok och Snapchat.\\",\\"poster\\",{\\"_27\\":28},\\"metaImage\\",\\"https://www.svtstatic.se/image-news/1280/16:9/x/y/z\\",\\"name\\"]',
-]
-# topMedia plus a clip in the body and one on a live report post.
-MANY = [
-    '[{\\"_1\\":2},\\"loaderData\\",{\\"_3\\":4},\\"layouts/RootLayout\\",{\\"_5\\":6},\\"page\\",{\\"_7\\":8,\\"_9\\":10,\\"_12\\":13,\\"_17\\":18},\\"__typename\\",\\"BreakingArticle\\",\\"topMedia\\",{\\"_11\\":22},\\"svtId\\",\\"body\\",[14],{\\"_15\\":16},\\"video\\",{\\"_11\\":23},\\"liveStream\\",{\\"_19\\":20},\\"posts\\",[21],{\\"_24\\":25},\\"eZx7Y99\\",\\"KxgaW2Z\\",\\"attachment\\",{\\"_11\\":26},\\"jR5GJ4y\\"]',
-]
+FULL = {
+    "__typename": "NewsArticle",
+    "title": "Appar tar over barnens fritid",
+    "published": "2026-08-28T05:30:05+02:00",
+    "section": {"__typename": "LocalNewsSection", "name": "Gavleborg"},
+    "topMedia": {
+        "__typename": "Video",
+        "svtId": "eZx7Y99",
+        "metadataTitle": "Barnens kompisar ersatts av appar",
+        "description": "Instagram, TikTok och Snapchat.",
+        "poster": {"metaImage": "https://www.svtstatic.se/image-news/1280/16:9/x/y/z"},
+    },
+}
+
+# Shaped like the vattenfall-okar-vinsten-tack-vare-hoga-elpriser article: topMedia
+# plus a clip in the body.
+TWO = {
+    "__typename": "NewsArticle",
+    "topMedia": {"__typename": "Video", "svtId": "e2dgE2w"},
+    "body": [
+        {"__typename": "Paragraph", "text": "Vattenfall okar vinsten."},
+        {"__typename": "VideoElement", "video": {"__typename": "Video", "svtId": "KR52n3B"}},
+    ],
+}
+
+# topMedia, a clip in the body, one on a live report post and topMedia repeated in the body.
+MANY = {
+    "__typename": "BreakingArticle",
+    "body": [
+        {"video": {"svtId": "KxgaW2Z"}},
+        {"video": {"svtId": "eZx7Y99"}},
+    ],
+    "liveStream": {"posts": [{"attachment": {"svtId": "jR5GJ4y"}}]},
+    "topMedia": {"svtId": "eZx7Y99"},
+}
 
 
-def page_data(chunks):
-    enqueue = "".join(f'window.__reactRouterContext.streamController.enqueue("{chunk}");' for chunk in chunks)
-    return f"<html><body><script>{enqueue}window.__reactRouterContext.streamController.close();</script></body></html>"
+def page_data(page):
+    # The graphql response is a json string inside the json cache, like the real pages.
+    cache = {"-11123104934": {"hasNext": False, "data": json.dumps({"_": True, "page": page, "vmas": []})}}
+    return f'<html><body><script id="_R_">window.__URQL_DATA__ = {json.dumps(cache)};</script></body></html>'
 
 
-class streamDataTest(unittest.TestCase):
-    def test_chunks(self):
-        page = _page(_stream_data(page_data(ARTICLE)))
-        assert page["__typename"] == "NewsArticle"
+class urqlPageTest(unittest.TestCase):
+    def test_page(self):
+        page = _urql_page(page_data(FULL))
         assert page["topMedia"]["svtId"] == "eZx7Y99"
+        assert page["section"]["name"] == "Gavleborg"
 
     def test_no_video(self):
-        assert _page(_stream_data(page_data(NO_VIDEO))) == {"__typename": "NewsArticle"}
-
-    def test_cyclic(self):
-        janson = _stream_data(page_data(CYCLIC))
-        assert janson["loaderData"]["loaderData"] is janson["loaderData"]
+        assert _urql_page(page_data(NO_VIDEO)) == NO_VIDEO
 
     def test_no_payload(self):
-        assert _stream_data("<html><body>nothing here</body></html>") is None
-        assert _page(None) is None
+        assert _urql_page("<html><body>nothing here</body></html>") is None
+
+    def test_broken(self):
+        assert _urql_page('<script id="_R_">window.__URQL_DATA__ = {"x": {"data": "{nope"}};</script>') is None
+        assert _urql_page('<script id="_R_">window.__URQL_DATA__ = {nope};</script>') is None
+
+    def test_no_page(self):
+        # Other queries can be in the cache too, skip the ones without a page.
+        cache = {
+            "1": {"hasNext": False, "data": json.dumps({"vmas": []})},
+            "2": {"hasNext": False, "data": json.dumps({"page": ARTICLE})},
+        }
+        data = f'<script id="_R_">window.__URQL_DATA__ = {json.dumps(cache)};</script>'
+        assert _urql_page(data) == ARTICLE
 
 
 class svtTest(unittest.TestCase):
@@ -72,9 +101,9 @@ class svtTest(unittest.TestCase):
 
 
 class metadataTest(unittest.TestCase):
-    def output(self, chunks):
+    def output(self, page):
         svt = Svt(setup_defaults(), URL)
-        page = _page(_stream_data(page_data(chunks)))
+        page = _urql_page(page_data(page))
         svt._set_metadata(page, page["topMedia"])
         return svt.output
 
@@ -100,11 +129,14 @@ class metadataTest(unittest.TestCase):
 
 
 class allVideosTest(unittest.TestCase):
-    def videos(self, chunks):
-        return _all_videos(_page(_stream_data(page_data(chunks))))
+    def videos(self, page):
+        return _all_videos(_urql_page(page_data(page)))
+
+    def test_two(self):
+        assert self.videos(TWO) == ["e2dgE2w", "KR52n3B"]
 
     def test_many(self):
-        # The main video first, then the rest in the order the page has them.
+        # The main video first even if the page has it last, then the rest in page order, once each.
         assert self.videos(MANY) == ["eZx7Y99", "KxgaW2Z", "jR5GJ4y"]
 
     def test_one(self):
@@ -113,22 +145,32 @@ class allVideosTest(unittest.TestCase):
     def test_none(self):
         assert self.videos(NO_VIDEO) == []
 
-    def test_episodes(self):
+
+class findAllEpisodesTest(unittest.TestCase):
+    def episodes(self, data, **config):
         svt = Svt(setup_defaults(), URL)
-        svt._urldata = page_data(MANY)
-        assert svt.find_all_episodes(svt.config) == [
-            "https://www.svtplay.se/video/jR5GJ4y",
-            "https://www.svtplay.se/video/KxgaW2Z",
-            "https://www.svtplay.se/video/eZx7Y99",
+        svt._urldata = data
+        for key, value in config.items():
+            svt.config.set(key, value)
+        return svt.find_all_episodes(svt.config)
+
+    def test_two(self):
+        assert self.episodes(page_data(TWO)) == [
+            "https://www.svtplay.se/video/KR52n3B",
+            "https://www.svtplay.se/video/e2dgE2w",
         ]
 
-    def test_episodes_no_payload(self):
-        svt = Svt(setup_defaults(), URL)
-        svt._urldata = "<html></html>"
-        assert svt.find_all_episodes(svt.config) == []
+    def test_reverse(self):
+        assert self.episodes(page_data(TWO), reverse_list=True) == [
+            "https://www.svtplay.se/video/e2dgE2w",
+            "https://www.svtplay.se/video/KR52n3B",
+        ]
 
-    def test_cyclic(self):
-        # _stream_data can hand back a structure that points at itself.
-        page = {"topMedia": {"svtId": "eZx7Y99"}}
-        page["self"] = page
-        assert _all_videos(page) == ["eZx7Y99"]
+    def test_all_last(self):
+        assert self.episodes(page_data(MANY), all_last=1) == ["https://www.svtplay.se/video/jR5GJ4y"]
+
+    def test_no_video(self):
+        assert self.episodes(page_data(NO_VIDEO)) == []
+
+    def test_no_payload(self):
+        assert self.episodes("<html></html>") == []

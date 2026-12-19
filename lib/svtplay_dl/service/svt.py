@@ -11,7 +11,7 @@ class Svt(Svtplay):
     supported_domains = ["svt.se", "www.svt.se"]
 
     def get(self):
-        page = _page(_stream_data(self.get_urldata()))
+        page = _urql_page(self.get_urldata())
         if page is None:
             yield ServiceError("Can't find video info.")
             return
@@ -43,7 +43,7 @@ class Svt(Svtplay):
             self.output["publishing_datetime"] = timestamp(page["published"])
 
     def find_all_episodes(self, config):
-        page = _page(_stream_data(self.get_urldata()))
+        page = _urql_page(self.get_urldata())
         if page is None:
             logging.error("Can't find video info.")
             return []
@@ -61,56 +61,28 @@ class Svt(Svtplay):
         return videos
 
 
-def _stream_data(data):
-    """Decode the turbo-stream payload that svt.se embeds in its pages.
-
-    The payload is a flat array where objects are {"_<keyindex>": <valueindex>}
-    and both indexes point back into the array. Negative values are sentinels
-    for null and undefined.
-    """
-    chunks = re.findall(r'streamController\.enqueue\("((?:[^"\\]|\\.)*)"\)', data)
-    if not chunks:
+def _urql_page(data):
+    """svt.se ships the graphql responses it rendered the page with as an urql cache."""
+    match = re.search(r"window\.__URQL_DATA__\s*=\s*(\{.*?\});?\s*</script>", data, re.S)
+    if not match:
         return None
 
     try:
-        flat = json.loads("".join(json.loads(f'"{chunk}"') for chunk in chunks))
+        cache = json.loads(match.group(1))
     except json.decoder.JSONDecodeError:
         return None
-    if not isinstance(flat, list) or not flat:
+    if not isinstance(cache, dict):
         return None
 
-    cache = {}
-
-    def unflatten(index):
-        if not isinstance(index, int) or index < 0 or index >= len(flat):
-            return None
-        if index in cache:
-            return cache[index]
-
-        value = flat[index]
-        # Cache before recursing, the payload is deduplicated and can point back
-        # at something we are still building.
-        if isinstance(value, dict):
-            item = cache[index] = {}
-            for key, pos in value.items():
-                item[flat[int(key[1:])]] = unflatten(pos)
-        elif isinstance(value, list):
-            item = cache[index] = []
-            for pos in value:
-                item.append(unflatten(pos))
-        else:
-            item = cache[index] = value
-        return item
-
-    return unflatten(0)
-
-
-def _page(janson):
-    if not isinstance(janson, dict):
-        return None
-    for data in janson.get("loaderData", {}).values():
-        if isinstance(data, dict) and isinstance(data.get("page"), dict):
-            return data["page"]
+    for result in cache.values():
+        if not isinstance(result, dict) or not isinstance(result.get("data"), str):
+            continue
+        try:
+            response = json.loads(result["data"])
+        except json.decoder.JSONDecodeError:
+            continue
+        if isinstance(response, dict) and isinstance(response.get("page"), dict):
+            return response["page"]
     return None
 
 
@@ -130,13 +102,8 @@ def _all_videos(page):
     liveStream posts on live reports and tagFeed on topic pages.
     """
     ids = []
-    seen = set()
 
     def find(data):
-        if id(data) in seen:
-            return
-        seen.add(id(data))
-
         if isinstance(data, dict):
             svt_id = data.get("svtId")
             if svt_id and svt_id not in ids:
