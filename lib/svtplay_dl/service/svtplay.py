@@ -84,7 +84,6 @@ class Svtplay(Service, MetadataThumbMixin):
 
         self.outputfilename(video_data, vid)
         self.extrametadata(video_data)
-        self.chaptersdata(video_data)
 
         res = self.http.get(URL_VIDEO_API + vid)
         try:
@@ -96,6 +95,10 @@ class Svtplay(Service, MetadataThumbMixin):
             yield ServiceError("Can't find any videos. Is it removed?")
             return
         videos = self._get_video(janson)
+
+        self.output["duration"] = janson["contentDuration"]
+        self.chaptersdata(video_data)
+
         yield from videos
 
     def _get_video(self, janson):
@@ -488,6 +491,8 @@ class Svtplay(Service, MetadataThumbMixin):
         for chapter in video_data["highlights"]:
             chap = {"title": chapter["name"], "startime": chapter["positionInSeconds"] * 1000}
             chapters.append(chap)
+        if len(chapters):
+            chapters.append({"title": "End", "startime": self.output["duration"] * 1000})
         self.output["chapters"] = chapters
 
 
